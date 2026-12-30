@@ -1,0 +1,6 @@
+config.json
+stats.json*
+relay
+relay.exe
+sticky-relay
+sticky-relay.exe

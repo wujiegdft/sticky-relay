@@ -1,0 +1,7 @@
+{
+  "listen":"127.0.0.1:8080",
+  "upstreams":[
+    {"name":"Relay A","url":"https://a.example.com/v1","key":"replace-A","dashboard":"https://a.example.com/console"},
+    {"name":"Relay B","url":"https://b.example.com/v1","key":"replace-B","dashboard":"https://b.example.com/console"}
+  ]
+}
