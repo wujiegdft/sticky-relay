@@ -46,14 +46,21 @@ func main() {
 		log.Fatal(err)
 	}
 	settings := struct {
-		Listen    string
-		Upstreams []site
-		Claude    []site `json:"claude_upstreams"`
+		Listen string
+		Codex  []site `json:"codex_upstreams"`
+		Legacy []site `json:"upstreams"`
+		Claude []site `json:"claude_upstreams"`
 	}{Listen: "127.0.0.1:17891"}
-	if json.Unmarshal(config, &settings) != nil || len(settings.Upstreams)+len(settings.Claude) == 0 {
+	if json.Unmarshal(config, &settings) != nil {
 		log.Fatal("请检查 config.json")
 	}
-	app := &relay{codex: pool{sites: settings.Upstreams}, claude: pool{sites: settings.Claude}, failures: map[string]string{}, days: map[string]map[string]counts{}}
+	if settings.Codex == nil {
+		settings.Codex = settings.Legacy
+	}
+	if len(settings.Codex)+len(settings.Claude) == 0 {
+		log.Fatal("请检查 config.json")
+	}
+	app := &relay{codex: pool{sites: settings.Codex}, claude: pool{sites: settings.Claude}, failures: map[string]string{}, days: map[string]map[string]counts{}}
 	host, _, err := net.SplitHostPort(settings.Listen)
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		log.Fatal("仅支持本机回环地址")

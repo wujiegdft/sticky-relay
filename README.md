@@ -31,7 +31,7 @@
 
 保留需要的线路池，至少配置一个。站名跨池唯一，历史统计按站名关联。上游 URL 应包含 API 版本前缀，例如 `https://example.com/v1`。代理拼接去掉 `/v1` 后的请求路径。每站可用 `auth` 选择 `bearer` 或 `x-api-key`。
 
-- Codex CLI 使用原有 `upstreams`，默认 Bearer。将 `base_url` 设为 `http://127.0.0.1:17891/v1`，使用 Responses HTTP/SSE，关闭 WebSocket。
+- Codex CLI 使用 `codex_upstreams`，默认 Bearer。兼容旧字段 `upstreams`，两者并存时优先使用新数组（即使为空）。将 `base_url` 设为 `http://127.0.0.1:17891/v1`，使用 Responses HTTP/SSE，关闭 WebSocket。
 - Claude Code 使用 `claude_upstreams`，默认 x-api-key。上游须支持 Anthropic Messages。设置环境变量 `ANTHROPIC_BASE_URL=http://127.0.0.1:17891` 和 `ANTHROPIC_AUTH_TOKEN=placeholder`。客户端地址末尾不加 `/v1`。
 
 `/v1/messages` 及其子路径（含 `count_tokens`）走 Claude 池，其余 `/v1/` 路径走 Codex 池。缺少对应池时返回 404。仅限可信单用户本机。代理只检查 Authorization 非空（Claude 也接受 x-api-key），随后用站点凭据替换。其他本地进程也能使用额度。
