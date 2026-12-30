@@ -1,10 +1,10 @@
 # Sticky Relay
 
-面向 Codex CLI 的轻量 Go 反向代理。上游失败时切换线路，后续请求沿用当前线路。内置只读看板，显示最近故障和 Token 缓存命中率。
+面向 Codex CLI 和 Claude Code 的轻量 Go 反向代理。两个客户端共用端口，各自独立切站。内置只读看板，分组显示当前线路、最近故障和 Token 缓存命中率。
 
 ## 为什么选择粘性故障转移
 
-假设 A 返回 429，Codex CLI 重试时改走 B。即使 A 恢复，后续请求也留在 B，直到 B 出现触发切换的故障。所有会话共享当前线路。这样能减少同一段上下文在不同站点间来回切换，增加复用提示词缓存的机会。如果中转站内部也会轮换账号，缓存命中仍无保证。
+假设 A 返回 429，Codex CLI 重试时改走 B。即使 A 恢复，后续请求也留在 B，直到 B 出现触发切换的故障。同一池内的所有会话共享当前线路。这样能减少同一段上下文在不同站点间来回切换，增加复用提示词缓存的机会。如果中转站内部也会轮换账号，缓存命中仍无保证。
 
 选型时，我们希望每站使用独立 Key，保留 Codex 的原始请求体，并能直接查看每站的失败记录和缓存命中率。
 
@@ -29,8 +29,16 @@
 
 复制 config.example.json 为 config.json，填入唯一站名、完整 API 根地址（通常含 /v1）、密钥和可选 dashboard。保护好明文配置。在配置目录运行 Windows 的 .\relay.exe 或 Linux 的 ./relay。自行构建用 Go 1.22+ 执行 go build -o relay .。
 
-Codex 的 base_url 设为 http://127.0.0.1:8080/v1，使用 Responses HTTP/SSE，关闭 WebSocket。客户端可使用占位 Key。仅限可信单用户本机，程序只检查 Authorization 非空，其他本地进程也能使用额度。
+保留需要的线路池，至少配置一个。站名跨池唯一，历史统计按站名关联。上游 URL 应包含 API 版本前缀，例如 `https://example.com/v1`。代理拼接去掉 `/v1` 后的请求路径。每站可用 `auth` 选择 `bearer` 或 `x-api-key`。
 
-打开 http://127.0.0.1:8080/dashboard 查看状态。401、403、429、502、503、504 或连接失败时全局切到下一站。429 改为 503，客户端负责重试。所有站点都失败时仍循环，直到客户端停止。重启回到首站，清空最近错误。
+- Codex CLI 使用原有 `upstreams`，默认 Bearer。将 `base_url` 设为 `http://127.0.0.1:17891/v1`，使用 Responses HTTP/SSE，关闭 WebSocket。
+- Claude Code 使用 `claude_upstreams`，默认 x-api-key。上游须支持 Anthropic Messages。设置环境变量 `ANTHROPIC_BASE_URL=http://127.0.0.1:17891` 和 `ANTHROPIC_AUTH_TOKEN=placeholder`。客户端地址末尾不加 `/v1`。
 
-每五秒将每日汇总写入 stats.json。按站名和进程本地日期归集，重试单独计数。只解析 Responses JSON 或单行 SSE 完成事件，超过 16 MiB 的单条记录、压缩响应或缺失 usage 时不计 Token。读取取 input_tokens_details.cached_tokens，写入取 input_tokens_details.cache_write_tokens 或 cache_creation_input_tokens。命中率分母仅含回报读取量的输入 Token。
+`/v1/messages` 及其子路径（含 `count_tokens`）走 Claude 池，其余 `/v1/` 路径走 Codex 池。缺少对应池时返回 404。仅限可信单用户本机。代理只检查 Authorization 非空（Claude 也接受 x-api-key），随后用站点凭据替换。其他本地进程也能使用额度。
+
+打开 http://127.0.0.1:17891/dashboard 查看状态。401、403、429、502、503、504 或连接失败时池内切站。Codex 将 429 改为 503。Claude 还对 500、529 和流内过载、限流、认证、权限及 API 错误切站。Claude 池有多个站点时，触发切站的 HTTP 错误会移除 Retry-After 和 x-should-retry，并将 403 改为 503，保留 429。重试由客户端负责。重启回到各池首站，清空最近错误。
+
+每五秒将每日汇总写入 stats.json。按站名和进程本地日期归集，重试单独计数。解析 JSON 或单行 SSE 数据，跳过超过 16 MiB 的记录。压缩响应、缺失 usage 或未完成的流无法保证计量。命中率分母仅含回报读取量的输入 Token。
+
+- Codex 输入含缓存，读取取 input_tokens_details.cached_tokens，写入取 input_tokens_details.cache_write_tokens 或 cache_creation_input_tokens。
+- Claude 总输入为 input_tokens、cache_read_input_tokens 和 cache_creation_input_tokens 之和。流式响应合并 message_start 与 message_delta 的累计用量，在 message_stop 结算一次。

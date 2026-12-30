@@ -1,5 +1,9 @@
 {
-  "listen":"127.0.0.1:8080",
+  "listen":"127.0.0.1:17891",
+  "claude_upstreams":[
+    {"name":"Claude A","url":"https://claude-a.example.com/v1","key":"replace-C","auth":"x-api-key"},
+    {"name":"Claude B","url":"https://claude-b.example.com/v1","key":"replace-D","auth":"bearer"}
+  ],
   "upstreams":[
     {"name":"Relay A","url":"https://a.example.com/v1","key":"replace-A","dashboard":"https://a.example.com/console"},
     {"name":"Relay B","url":"https://b.example.com/v1","key":"replace-B","dashboard":"https://b.example.com/console"}

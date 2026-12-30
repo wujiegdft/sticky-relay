@@ -18,17 +18,19 @@ import (
 )
 
 type site struct {
-	Name, URL, Key, Dashboard string
-	target                    *url.URL
+	Name, URL, Key, Dashboard, Auth string
+	target                          *url.URL
+}
+type pool struct {
+	sites      []site
+	generation int
 }
 type relay struct {
-	Listen     string
-	Upstreams  []site
-	mu         sync.Mutex
-	generation int
-	failures   map[string]string
-	days       map[string]map[string]counts
-	dirty      bool
+	codex, claude pool
+	mu            sync.Mutex
+	failures      map[string]string
+	days          map[string]map[string]counts
+	dirty         bool
 }
 
 func parseURL(raw string) *url.URL {
@@ -43,24 +45,41 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	app := &relay{Listen: "127.0.0.1:8080", failures: map[string]string{}, days: map[string]map[string]counts{}}
-	if json.Unmarshal(config, app) != nil || len(app.Upstreams) == 0 {
+	settings := struct {
+		Listen    string
+		Upstreams []site
+		Claude    []site `json:"claude_upstreams"`
+	}{Listen: "127.0.0.1:17891"}
+	if json.Unmarshal(config, &settings) != nil || len(settings.Upstreams)+len(settings.Claude) == 0 {
 		log.Fatal("请检查 config.json")
 	}
-	host, _, err := net.SplitHostPort(app.Listen)
+	app := &relay{codex: pool{sites: settings.Upstreams}, claude: pool{sites: settings.Claude}, failures: map[string]string{}, days: map[string]map[string]counts{}}
+	host, _, err := net.SplitHostPort(settings.Listen)
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		log.Fatal("仅支持本机回环地址")
 	}
 	seen := map[string]bool{}
-	for index := range app.Upstreams {
-		node := &app.Upstreams[index]
-		if seen[node.Name] || node.Name == "" || node.Key == "" {
-			log.Fatal("站名应唯一，名称和 Key 不能为空")
-		}
-		seen[node.Name] = true
-		node.target = parseURL(node.URL)
-		if node.Dashboard != "" {
-			parseURL(node.Dashboard)
+	for _, group := range []*pool{&app.codex, &app.claude} {
+		for index := range group.sites {
+			node := &group.sites[index]
+			node.Auth = strings.ToLower(node.Auth)
+			if node.Auth == "" {
+				node.Auth = "bearer"
+				if group == &app.claude {
+					node.Auth = "x-api-key"
+				}
+			}
+			if node.Auth != "bearer" && node.Auth != "x-api-key" {
+				log.Fatal("auth 仅支持 bearer 或 x-api-key")
+			}
+			if seen[node.Name] || node.Name == "" || node.Key == "" {
+				log.Fatal("站名应唯一，名称和 Key 不能为空")
+			}
+			seen[node.Name] = true
+			node.target = parseURL(node.URL)
+			if node.Dashboard != "" {
+				parseURL(node.Dashboard)
+			}
 		}
 	}
 	data, err := os.ReadFile("stats.json")
@@ -71,11 +90,11 @@ func main() {
 	} else if !os.IsNotExist(err) {
 		log.Fatal(err)
 	}
-	server := &http.Server{Addr: app.Listen, Handler: app, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Addr: settings.Listen, Handler: app, ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
-		log.Print("http://" + app.Listen + "/dashboard")
+		log.Print("http://" + settings.Listen + "/dashboard")
 		if err := server.ListenAndServe(); err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
@@ -106,13 +125,24 @@ func (app *relay) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 		app.dashboard(writer, req)
 		return
 	}
-	if !strings.HasPrefix(req.URL.Path, "/v1/") || req.Header.Get("Authorization") == "" || req.Header.Get("Origin") != "" {
+	messages := strings.TrimSuffix(req.URL.Path, "/") == "/v1/messages"
+	claude := messages || strings.HasPrefix(req.URL.Path, "/v1/messages/")
+	group := &app.codex
+	if claude {
+		group = &app.claude
+	}
+	authorized := req.Header.Get("Authorization") != "" || (claude && req.Header.Get("X-Api-Key") != "")
+	if !strings.HasPrefix(req.URL.Path, "/v1/") || !authorized || req.Header.Get("Origin") != "" {
 		http.Error(writer, "local API only", 403)
 		return
 	}
+	if len(group.sites) == 0 {
+		http.Error(writer, "upstream pool not configured", 404)
+		return
+	}
 	app.mu.Lock()
-	version := app.generation
-	node := app.Upstreams[version%len(app.Upstreams)]
+	version := group.generation
+	node := group.sites[version%len(group.sites)]
 	app.mu.Unlock()
 	day := time.Now().Format(time.DateOnly)
 	app.record(day, node.Name, counts{Requests: 1})
@@ -120,8 +150,8 @@ func (app *relay) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 		app.mu.Lock()
 		defer app.mu.Unlock()
 		app.failures[node.Name] = time.Now().Format(time.DateTime) + " · " + reason
-		if rotate && app.generation == version {
-			app.generation++
+		if rotate && group.generation == version {
+			group.generation++
 		}
 	}
 	proxy := httputil.ReverseProxy{Transport: transport, FlushInterval: -1,
@@ -129,7 +159,13 @@ func (app *relay) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 			pair.Out.URL.Path = strings.TrimPrefix(pair.Out.URL.Path, "/v1")
 			pair.Out.URL.RawPath = strings.TrimPrefix(pair.Out.URL.RawPath, "/v1")
 			pair.SetURL(node.target)
-			pair.Out.Header.Set("Authorization", "Bearer "+node.Key)
+			pair.Out.Header.Del("Authorization")
+			pair.Out.Header.Del("X-Api-Key")
+			if node.Auth == "x-api-key" {
+				pair.Out.Header.Set("X-Api-Key", node.Key)
+			} else {
+				pair.Out.Header.Set("Authorization", "Bearer "+node.Key)
+			}
 			pair.Out.Header.Set("Accept-Encoding", "identity")
 		},
 		ErrorHandler: func(out http.ResponseWriter, request *http.Request, err error) {
@@ -148,14 +184,24 @@ func (app *relay) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 			code := resp.StatusCode
 			if code >= 400 {
 				rotate := code == 401 || code == 403 || code == 429 || code == 502 || code == 503 || code == 504
+				rotate = rotate || claude && (code == 500 || code == 529)
 				fail(resp.Status, rotate)
-				if code == 429 {
+				if claude && rotate && len(group.sites) > 1 {
+					resp.Header.Del("Retry-After")
+					resp.Header.Del("X-Should-Retry")
+				}
+				if (!claude && code == 429) || (claude && code == 403 && len(group.sites) > 1) {
 					resp.StatusCode = 503
 					resp.Status = "503 Service Unavailable"
 					resp.Header.Del("Retry-After")
 				}
-			} else if code == 200 && strings.HasPrefix(req.URL.Path, "/v1/responses") {
-				resp.Body = &meter{ReadCloser: resp.Body, stream: strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream"), submit: func(total counts) { app.record(day, node.Name, total) }}
+			} else if code == 200 && (strings.HasPrefix(req.URL.Path, "/v1/responses") || messages) {
+				if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+					return nil
+				}
+				resp.Body = &meter{ReadCloser: resp.Body, claude: claude, fail: fail,
+					ctx:    req.Context(),
+					stream: strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream"), submit: func(total counts) { app.record(day, node.Name, total) }}
 			}
 			return nil
 		}}

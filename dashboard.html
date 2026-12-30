@@ -10,9 +10,9 @@ small,footer,dt{color:#577080;font-size:13px}dl{display:grid;grid-template-colum
 dd{margin:4px 0;font-size:21px;font-weight:600}strong{font-size:19px;margin-right:10px}footer{line-height:2}
 </style>
 <header><h1>中转站</h1><nav><a href="?period=today" aria-current="{{eq .Period "today"}}">今日</a><a href="?period=week" aria-current="{{eq .Period "week"}}">近 7 天</a><a href="?period=all" aria-current="{{eq .Period "all"}}">累计</a></nav></header>
-{{range .Rows}}
+{{range .Groups}}<h2>{{.Title}}</h2>{{range .Rows}}
 <article class="{{if .Current}}active{{end}}">
 <section><div><strong>{{.Name}}</strong><span>{{if .Current}}● 当前{{else}}备用{{end}}</span></div>{{if .Link}}<a href="{{.Link}}" target="_blank" rel="noopener noreferrer">控制台 ↗</a>{{end}}</section>
 <dl><div><dt>请求次数</dt><dd>{{.Requests}}</dd></div><div><dt>输入</dt><dd>{{if .Reports}}{{.Input}}{{else}}—{{end}}</dd></div><div><dt>输出</dt><dd>{{if .Reports}}{{.Output}}{{else}}—{{end}}</dd></div><div><dt>缓存读取</dt><dd>{{if .Reads}}{{.Read}}{{else}}—{{end}}</dd></div><div><dt>缓存写入</dt><dd>{{if .Writes}}{{.Write}}{{else}}—{{end}}</dd></div><div><dt>命中率</dt><dd>{{.Rate}}</dd></div></dl>
-<section><small>最近失败　{{or .Failure "—"}}</small><small>用量回报 {{.Reports}} 次</small></section></article>{{end}}
+<section><small>最近失败　{{or .Failure "—"}}</small><small>用量回报 {{.Reports}} 次</small></section></article>{{end}}{{end}}
 <footer>{{.Time}} 更新 · 每 5 秒刷新 · 仅统计已回报的 Token，命中率按提供缓存读取量的请求加权计算。备用状态不代表健康。</footer></html>

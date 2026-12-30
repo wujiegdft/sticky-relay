@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -68,6 +69,10 @@ func (app *relay) save() {
 
 type meter struct {
 	io.ReadCloser
+	ctx                context.Context
+	claude             bool
+	usage              *claudeUsage
+	fail               func(string, bool)
 	stream, skip, done bool
 	pending            []byte
 	submit             func(counts)
@@ -95,6 +100,10 @@ func (reader *meter) Read(buffer []byte) (int, error) {
 	if err == io.EOF && !reader.done {
 		reader.finish()
 	}
+	if err != nil && reader.claude && reader.stream && !reader.done && reader.ctx.Err() == nil {
+		reader.done = true
+		reader.fail("Claude · SSE 提前中断", true)
+	}
 	return size, err
 }
 func (reader *meter) finish() {
@@ -105,10 +114,17 @@ func (reader *meter) finish() {
 		return
 	}
 	if reader.stream {
-		if !bytes.HasPrefix(data, []byte("data:")) || !bytes.Contains(data, []byte("response.completed")) {
+		if !bytes.HasPrefix(data, []byte("data:")) {
 			return
 		}
 		data = data[5:]
+	}
+	if reader.claude {
+		reader.anthropic(data)
+		return
+	}
+	if reader.stream && !bytes.Contains(data, []byte("response.completed")) {
+		return
 	}
 	type usage struct {
 		Input   int64  `json:"input_tokens"`
@@ -155,6 +171,68 @@ func (reader *meter) finish() {
 	reader.submit(total)
 }
 
+type claudeUsage struct {
+	Input  int64  `json:"input_tokens"`
+	Output int64  `json:"output_tokens"`
+	Read   *int64 `json:"cache_read_input_tokens"`
+	Write  *int64 `json:"cache_creation_input_tokens"`
+}
+
+func (reader *meter) anthropic(data []byte) {
+	if reader.stream && !bytes.Contains(data, []byte(`"message_start"`)) && !bytes.Contains(data, []byte(`"message_delta"`)) && !bytes.Contains(data, []byte(`"message_stop"`)) && !bytes.Contains(data, []byte(`"error"`)) {
+		return
+	}
+	var event struct {
+		Type    string
+		Message struct{ Usage *claudeUsage }
+		Usage   json.RawMessage
+		Error   struct{ Type string }
+	}
+	if json.Unmarshal(data, &event) != nil {
+		return
+	}
+	switch event.Type {
+	case "error":
+		reader.done = true
+		switch event.Error.Type {
+		case "overloaded_error", "api_error", "rate_limit_error", "authentication_error", "permission_error":
+			reader.fail("Claude · "+event.Error.Type, true)
+		default:
+			reader.fail("Claude · "+event.Error.Type, false)
+		}
+		return
+	case "message_start":
+		reader.usage = event.Message.Usage
+		return
+	case "message_delta", "message", "":
+		if json.Unmarshal(event.Usage, &reader.usage) != nil || reader.stream {
+			return
+		}
+	case "message_stop":
+		reader.done = true
+	default:
+		return
+	}
+	info := reader.usage
+	if info == nil {
+		return
+	}
+	total := counts{Reports: 1, Input: info.Input, Output: info.Output}
+	if info.Write != nil {
+		total.Writes = 1
+		total.Write = *info.Write
+		total.Input += total.Write
+	}
+	if info.Read != nil {
+		total.Reads = 1
+		total.Read = *info.Read
+		total.Input += total.Read
+		total.Measured = total.Input
+	}
+	reader.done = true
+	reader.submit(total)
+}
+
 //go:embed dashboard.html
 var markup string
 var page = template.Must(template.New("dashboard").Parse(markup))
@@ -176,21 +254,35 @@ func (app *relay) dashboard(writer http.ResponseWriter, req *http.Request) {
 		Current             bool
 		counts
 	}
-	rows := []row{}
+	type section struct {
+		Title string
+		Rows  []row
+	}
+	var groups []section
 	app.mu.Lock()
-	for index, node := range app.Upstreams {
-		item := row{Name: node.Name, Link: node.Dashboard, Failure: app.failures[node.Name], Current: index == app.generation%len(app.Upstreams)}
-		for day, stats := range app.days {
-			if day >= since {
-				item.add(stats[node.Name])
-			}
+	for _, group := range []*pool{&app.codex, &app.claude} {
+		if len(group.sites) == 0 {
+			continue
 		}
-		rows = append(rows, item)
+		block := section{Title: "Codex"}
+		if group == &app.claude {
+			block.Title = "Claude Code"
+		}
+		for index, node := range group.sites {
+			item := row{Name: node.Name, Link: node.Dashboard, Failure: app.failures[node.Name], Current: index == group.generation%len(group.sites)}
+			for day, stats := range app.days {
+				if day >= since {
+					item.add(stats[node.Name])
+				}
+			}
+			block.Rows = append(block.Rows, item)
+		}
+		groups = append(groups, block)
 	}
 	app.mu.Unlock()
 	writer.Header().Set("Cache-Control", "no-store")
 	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := page.Execute(writer, map[string]any{"Rows": rows, "Period": period, "Time": now.Format(time.TimeOnly)}); err != nil {
+	if err := page.Execute(writer, map[string]any{"Groups": groups, "Period": period, "Time": now.Format(time.TimeOnly)}); err != nil {
 		log.Print(err)
 	}
 }
