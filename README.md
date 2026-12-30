@@ -40,5 +40,7 @@
 
 每五秒将每日汇总写入 stats.json。按站名和进程本地日期归集，重试单独计数。解析 JSON 或单行 SSE 数据，跳过超过 16 MiB 的记录。压缩响应、缺失 usage 或未完成的流无法保证计量。命中率分母仅含回报读取量的输入 Token。
 
+延时从中转站收到请求开始计算。首字计至首个非空文本事件，整体计至转发结束。非流式、纯工具调用等无首字样本。站点平均值和 P95 仅统计成功请求。全站保留最近 100 条请求明细，按完成时间倒序展示。为计算各时段的精确 P95，按日保留成功请求的毫秒数，文件大小随请求量增长。新版可读取旧统计，首次写入后格式改变，回退前请恢复升级前的备份。
+
 - Codex 输入含缓存，读取取 input_tokens_details.cached_tokens，写入取 input_tokens_details.cache_write_tokens 或 cache_creation_input_tokens。
 - Claude 总输入为 input_tokens、cache_read_input_tokens 和 cache_creation_input_tokens 之和。流式响应合并 message_start 与 message_delta 的累计用量，在 message_stop 结算一次。

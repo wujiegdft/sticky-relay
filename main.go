@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ type pool struct {
 	generation int
 }
 type relay struct {
+	recent        []sample
 	codex, claude pool
 	mu            sync.Mutex
 	failures      map[string]string
@@ -91,7 +93,10 @@ func main() {
 	}
 	data, err := os.ReadFile("stats.json")
 	if err == nil {
-		if json.Unmarshal(data, &app.days) != nil || app.days == nil {
+		var saved history
+		if json.Unmarshal(data, &saved) == nil && saved.Days != nil {
+			app.days, app.recent = saved.Days, saved.Recent
+		} else if json.Unmarshal(data, &app.days) != nil || app.days == nil {
 			log.Fatal("stats.json 无效")
 		}
 	} else if !os.IsNotExist(err) {
@@ -128,6 +133,7 @@ var transport = func() *http.Transport {
 }()
 
 func (app *relay) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
+	start := time.Now()
 	if req.URL.Path == "/dashboard" {
 		app.dashboard(writer, req)
 		return
@@ -151,7 +157,18 @@ func (app *relay) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 	version := group.generation
 	node := group.sites[version%len(group.sites)]
 	app.mu.Unlock()
-	day := time.Now().Format(time.DateOnly)
+	day := start.Format(time.DateOnly)
+	result := sample{At: start.Format(time.DateTime), Name: node.Name, Status: "连接失败"}
+	finished := false
+	defer func() {
+		result.Total = elapsed(start)
+		if req.Context().Err() != nil {
+			result.Status = "已取消"
+		} else if !finished {
+			result.Status = "传输中断"
+		}
+		app.complete(day, result)
+	}()
 	app.record(day, node.Name, counts{Requests: 1})
 	fail := func(reason string, rotate bool) {
 		app.mu.Lock()
@@ -189,6 +206,10 @@ func (app *relay) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			code := resp.StatusCode
+			result.Status = "成功"
+			if code < 200 || code >= 300 {
+				result.Status = fmt.Sprintf("HTTP %d", code)
+			}
 			if code >= 400 {
 				rotate := code == 401 || code == 403 || code == 429 || code == 502 || code == 503 || code == 504
 				rotate = rotate || claude && (code == 500 || code == 529)
@@ -206,11 +227,15 @@ func (app *relay) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 				if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
 					return nil
 				}
-				resp.Body = &meter{ReadCloser: resp.Body, claude: claude, fail: fail,
+				if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+					result.Status = "流中断"
+				}
+				resp.Body = &meter{ReadCloser: resp.Body, claude: claude, fail: fail, start: start, result: &result,
 					ctx:    req.Context(),
 					stream: strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream"), submit: func(total counts) { app.record(day, node.Name, total) }}
 			}
 			return nil
 		}}
 	proxy.ServeHTTP(writer, req)
+	finished = true
 }

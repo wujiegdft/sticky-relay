@@ -8,11 +8,17 @@ a{color:#006e66;text-decoration:none}nav a,span{padding:7px 12px;border-radius:9
 .active{border-color:#42aa92}.active span{background:#d7f6ec;color:#006e55}
 small,footer,dt{color:#577080;font-size:13px}dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:18px;margin:24px 0}
 dd{margin:4px 0;font-size:21px;font-weight:600}strong{font-size:19px;margin-right:10px}footer{line-height:2}
+article{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{text-align:right;padding:10px;border-bottom:1px solid #e5ebef}th{color:#577080}td:nth-child(-n+2),th:nth-child(-n+2){text-align:left}.error{color:#a53820}
 </style>
 <header><h1>中转站</h1><nav><a href="?period=today" aria-current="{{eq .Period "today"}}">今日</a><a href="?period=week" aria-current="{{eq .Period "week"}}">近 7 天</a><a href="?period=all" aria-current="{{eq .Period "all"}}">累计</a></nav></header>
 {{range .Groups}}<h2>{{.Title}}</h2>{{range .Rows}}
 <article class="{{if .Current}}active{{end}}">
 <section><div><strong>{{.Name}}</strong><span>{{if .Current}}● 当前{{else}}备用{{end}}</span></div>{{if .Link}}<a href="{{.Link}}" target="_blank" rel="noopener noreferrer">控制台 ↗</a>{{end}}</section>
 <dl><div><dt>请求次数</dt><dd>{{.Requests}}</dd></div><div><dt>输入</dt><dd>{{if .Reports}}{{.Input}}{{else}}—{{end}}</dd></div><div><dt>输出</dt><dd>{{if .Reports}}{{.Output}}{{else}}—{{end}}</dd></div><div><dt>缓存读取</dt><dd>{{if .Reads}}{{.Read}}{{else}}—{{end}}</dd></div><div><dt>缓存写入</dt><dd>{{if .Writes}}{{.Write}}{{else}}—{{end}}</dd></div><div><dt>命中率</dt><dd>{{.Rate}}</dd></div></dl>
+<dl><div><dt>平均首字延时</dt><dd>{{.First.Average}}</dd></div><div><dt>首字 P95</dt><dd>{{.First.P95}}</dd></div><div><dt>平均整体延时</dt><dd>{{.Total.Average}}</dd></div><div><dt>整体 P95</dt><dd>{{.Total.P95}}</dd></div></dl>
 <section><small>最近失败　{{or .Failure "—"}}</small><small>用量回报 {{.Reports}} 次</small></section></article>{{end}}{{end}}
+<h2>最近请求</h2>
+<small>全站保留最近 100 条，按完成时间倒序。延时汇总仅含成功请求，非流式或无文本输出时首字显示 —。</small>
+<article><table><thead><tr><th>开始时间</th><th>站点</th><th>首字延时</th><th>整体延时</th><th>状态</th></tr></thead>
+<tbody>{{range .Recent}}<tr><td>{{.At}}</td><td>{{.Name}}</td><td>{{.First}}</td><td>{{.Total}}</td><td class="{{if ne .Status "成功"}}error{{end}}">{{.Status}}</td></tr>{{else}}<tr><td colspan="5">所选时段暂无请求</td></tr>{{end}}</tbody></table></article>
 <footer>{{.Time}} 更新 · 每 5 秒刷新 · 仅统计已回报的 Token，命中率按提供缓存读取量的请求加权计算。备用状态不代表健康。</footer></html>

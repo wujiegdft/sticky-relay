@@ -11,12 +11,77 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 )
 
-type counts struct{ Requests, Reports, Input, Output, Read, Write, Measured, Reads, Writes int64 }
+type history struct {
+	Days   map[string]map[string]counts
+	Recent []sample
+}
+type sample struct {
+	At, Name, Status string
+	First, Total     latency
+}
+type latency int64
+
+func elapsed(start time.Time) latency { return latency(max(1, time.Since(start).Milliseconds())) }
+func (value latency) String() string {
+	if value == 0 {
+		return "—"
+	}
+	if value < 1000 {
+		return fmt.Sprintf("%d ms", value)
+	}
+	return fmt.Sprintf("%.2f s", float64(value)/1000)
+}
+
+type timings []latency
+
+func (values timings) Average() latency {
+	if len(values) == 0 {
+		return 0
+	}
+	var sum latency
+	for _, value := range values {
+		sum += value
+	}
+	return (sum + latency(len(values))/2) / latency(len(values))
+}
+func (values timings) P95() latency {
+	if len(values) == 0 {
+		return 0
+	}
+	slices.Sort(values)
+	return values[len(values)-1-len(values)/20]
+}
+
+type counts struct {
+	Requests, Reports, Input, Output, Read, Write, Measured, Reads, Writes int64
+	First, Total                                                           timings
+}
+
+func (app *relay) complete(day string, result sample) {
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	app.recent = append(app.recent, result)
+	if len(app.recent) > 100 {
+		app.recent = app.recent[len(app.recent)-100:]
+	}
+	if result.Status == "成功" {
+		total := app.days[day][result.Name]
+		if result.First > 0 {
+			total.First = append(total.First, result.First)
+		}
+		total.Total = append(total.Total, result.Total)
+		app.days[day][result.Name] = total
+	}
+	app.dirty = true
+}
 
 func (total *counts) add(part counts) {
+	total.First = append(total.First, part.First...)
+	total.Total = append(total.Total, part.Total...)
 	total.Requests += part.Requests
 	total.Reports += part.Reports
 	total.Input += part.Input
@@ -50,7 +115,7 @@ func (app *relay) save() {
 		app.mu.Unlock()
 		return
 	}
-	data, err := json.Marshal(app.days)
+	data, err := json.Marshal(history{Days: app.days, Recent: app.recent})
 	app.dirty = false
 	app.mu.Unlock()
 	if err == nil {
@@ -68,6 +133,8 @@ func (app *relay) save() {
 }
 
 type meter struct {
+	start  time.Time
+	result *sample
 	io.ReadCloser
 	ctx                context.Context
 	claude             bool
@@ -118,12 +185,36 @@ func (reader *meter) finish() {
 			return
 		}
 		data = data[5:]
+		if reader.result.First == 0 {
+			var event struct {
+				Type  string
+				Delta json.RawMessage
+				Block struct{ Type, Text string } `json:"content_block"`
+			}
+			if json.Unmarshal(data, &event) == nil {
+				var text string
+				switch {
+				case !reader.claude && event.Type == "response.output_text.delta":
+					json.Unmarshal(event.Delta, &text)
+				case reader.claude && event.Type == "content_block_delta":
+					var delta struct{ Type, Text string }
+					if json.Unmarshal(event.Delta, &delta) == nil && delta.Type == "text_delta" {
+						text = delta.Text
+					}
+				case reader.claude && event.Type == "content_block_start" && event.Block.Type == "text":
+					text = event.Block.Text
+				}
+				if text != "" {
+					reader.result.First = elapsed(reader.start)
+				}
+			}
+		}
 	}
 	if reader.claude {
 		reader.anthropic(data)
 		return
 	}
-	if reader.stream && !bytes.Contains(data, []byte("response.completed")) {
+	if reader.stream && !bytes.Contains(data, []byte("response.completed")) && !bytes.Contains(data, []byte("response.failed")) && !bytes.Contains(data, []byte("response.incomplete")) && !bytes.Contains(data, []byte(`"error"`)) {
 		return
 	}
 	type usage struct {
@@ -136,6 +227,7 @@ func (reader *meter) finish() {
 		} `json:"input_tokens_details"`
 	}
 	var event struct {
+		Status   string
 		Type     string
 		Usage    *usage
 		Response struct{ Usage *usage }
@@ -144,11 +236,18 @@ func (reader *meter) finish() {
 		return
 	}
 	info := event.Usage
+	if event.Status == "failed" || event.Status == "incomplete" || event.Type == "response.failed" || event.Type == "response.incomplete" || event.Type == "error" {
+		reader.result.Status = "生成失败"
+		reader.done = true
+		return
+	}
 	if reader.stream {
 		if event.Type != "response.completed" {
 			return
 		}
 		info = event.Response.Usage
+		reader.result.Status = "成功"
+		reader.done = true
 	}
 	if info == nil {
 		return
@@ -193,6 +292,7 @@ func (reader *meter) anthropic(data []byte) {
 	}
 	switch event.Type {
 	case "error":
+		reader.result.Status = "生成失败"
 		reader.done = true
 		switch event.Error.Type {
 		case "overloaded_error", "api_error", "rate_limit_error", "authentication_error", "permission_error":
@@ -209,6 +309,7 @@ func (reader *meter) anthropic(data []byte) {
 			return
 		}
 	case "message_stop":
+		reader.result.Status = "成功"
 		reader.done = true
 	default:
 		return
@@ -260,6 +361,12 @@ func (app *relay) dashboard(writer http.ResponseWriter, req *http.Request) {
 	}
 	var groups []section
 	app.mu.Lock()
+	var recent []sample
+	for index := len(app.recent) - 1; index >= 0; index-- {
+		if app.recent[index].At >= since {
+			recent = append(recent, app.recent[index])
+		}
+	}
 	for _, group := range []*pool{&app.codex, &app.claude} {
 		if len(group.sites) == 0 {
 			continue
@@ -282,7 +389,7 @@ func (app *relay) dashboard(writer http.ResponseWriter, req *http.Request) {
 	app.mu.Unlock()
 	writer.Header().Set("Cache-Control", "no-store")
 	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := page.Execute(writer, map[string]any{"Groups": groups, "Period": period, "Time": now.Format(time.TimeOnly)}); err != nil {
+	if err := page.Execute(writer, map[string]any{"Recent": recent, "Groups": groups, "Period": period, "Time": now.Format(time.TimeOnly)}); err != nil {
 		log.Print(err)
 	}
 }
